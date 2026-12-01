@@ -123,9 +123,92 @@ export async function startWhatsAppBot() {
       }
     });
 
-    // Buffer de mensajes entrantes por usuario para agrupar ráfagas rápidas (ej. "Hola" y luego "buenas tardes")
+    // Buffer de mensajes entrantes por usuario para agrupar ráfagas rápidas (ej. "Llevo 8 llamadas" + "No me contestan")
     const userMessageBuffers = new Map();
-    const DEBOUNCE_WAIT_MS = 2500; // Espera 2.5 segundos tras el último mensaje para responder una sola vez
+    const processingJids = new Set();
+    const botSentMessageIds = new Set();
+    const humanTakeoverUntil = new Map();
+    const DEBOUNCE_WAIT_MS = 4500; // Espera 4.5 segundos tras el último mensaje para responder una sola vez
+    const HUMAN_TAKEOVER_PAUSE_MS = 15 * 60 * 1000; // Pausa de 15 min si el personal humano responde manualmente en ese chat
+
+    function rememberBotMessageId(msgId) {
+      if (!msgId) return;
+      botSentMessageIds.add(msgId);
+      if (botSentMessageIds.size > 200) {
+        const firstId = botSentMessageIds.values().next().value;
+        botSentMessageIds.delete(firstId);
+      }
+    }
+
+    function scheduleBufferFlush(jid, delayMs = DEBOUNCE_WAIT_MS) {
+      const buffer = userMessageBuffers.get(jid);
+      if (!buffer) return;
+
+      if (buffer.timer) {
+        clearTimeout(buffer.timer);
+      }
+
+      buffer.timer = setTimeout(async () => {
+        // Si ya hay una respuesta en curso para este cliente, esperar un momento para no responder duplicado ni en paralelo
+        if (processingJids.has(jid)) {
+          scheduleBufferFlush(jid, 1500);
+          return;
+        }
+
+        // Si un humano tomó el chat mientras esperaba, cancelar respuesta automática
+        const pausedUntil = humanTakeoverUntil.get(jid) || 0;
+        if (Date.now() < pausedUntil) {
+          userMessageBuffers.delete(jid);
+          return;
+        }
+
+        const currentBuffer = userMessageBuffers.get(jid);
+        if (!currentBuffer || currentBuffer.messages.length === 0) return;
+
+        userMessageBuffers.delete(jid);
+        processingJids.add(jid);
+
+        const fullMessageText = currentBuffer.messages.join('\n').trim();
+        const finalSenderName = currentBuffer.senderName || 'Cliente';
+
+        try {
+          // 1. Indicar que el bot está escribiendo
+          await sock.sendPresenceUpdate('composing', jid);
+
+          // 2. Pequeño retardo natural para simular escritura humana
+          if (config.bot.typingDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, config.bot.typingDelayMs));
+          }
+
+          // Verificar nuevamente que no haya intervenido un humano durante el retardo
+          if (Date.now() < (humanTakeoverUntil.get(jid) || 0)) {
+            await sock.sendPresenceUpdate('paused', jid);
+            return;
+          }
+
+          // 3. Obtener respuesta de IA (procesando el mensaje completo agrupado)
+          const replyText = await getAiResponse(jid, fullMessageText, finalSenderName);
+
+          // 4. Detener indicador de escribiendo
+          await sock.sendPresenceUpdate('paused', jid);
+
+          // 5. Enviar mensaje de respuesta único al cliente y registrar su ID
+          if (replyText) {
+            const sentMsg = await sock.sendMessage(jid, { text: replyText });
+            rememberBotMessageId(sentMsg?.key?.id);
+            addBotLog(`🤖 Respuesta enviada a ${finalSenderName}: "${replyText.substring(0, 60)}..."`);
+          }
+        } catch (error) {
+          console.error(`❌ Error enviando respuesta a ${jid}:`, error);
+        } finally {
+          processingJids.delete(jid);
+          // Si llegaron nuevos mensajes mientras se generaba la respuesta anterior, procesarlos ahora en orden
+          if (userMessageBuffers.has(jid)) {
+            scheduleBufferFlush(jid, 2000);
+          }
+        }
+      }, delayMs);
+    }
 
     // Manejador de mensajes entrantes
     sock.ev.on('messages.upsert', async (m) => {
@@ -133,16 +216,29 @@ export async function startWhatsAppBot() {
       if (m.type !== 'notify') return;
 
       for (const msg of m.messages) {
-        // Ignorar mensajes enviados por el propio bot para evitar bucles
-        if (msg.key.fromMe) continue;
-
         const jid = msg.key.remoteJid;
 
-        // Ignorar actualizaciones de estados o broadcasts
-        if (!jid || jid === 'status@broadcast') continue;
+        // Ignorar actualizaciones de estados, broadcasts o grupos
+        if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us')) continue;
 
-        // Si es un grupo, ignorar para solo responder chats individuales
-        if (jid.endsWith('@g.us')) {
+        // Detectar si un humano del equipo respondió manualmente desde el celular de Comelonches
+        if (msg.key.fromMe) {
+          const msgId = msg.key.id;
+          const isManualText = Boolean(
+            msg.message?.conversation || msg.message?.extendedTextMessage?.text
+          );
+          if (isManualText && !botSentMessageIds.has(msgId)) {
+            humanTakeoverUntil.set(jid, Date.now() + HUMAN_TAKEOVER_PAUSE_MS);
+            const pendingBuffer = userMessageBuffers.get(jid);
+            if (pendingBuffer?.timer) clearTimeout(pendingBuffer.timer);
+            userMessageBuffers.delete(jid);
+            addBotLog(`👤 Respuesta manual detectada para ${jid.split('@')[0]}. Bot pausado 15 min en este chat.`);
+          }
+          continue;
+        }
+
+        // Si el equipo humano está atendiendo este chat manualmente, no interrumpir
+        if (Date.now() < (humanTakeoverUntil.get(jid) || 0)) {
           continue;
         }
 
@@ -182,39 +278,8 @@ export async function startWhatsAppBot() {
           buffer.senderName = senderName;
         }
 
-        // Cancelar el temporizador anterior si el usuario sigue enviando mensajes
-        if (buffer.timer) {
-          clearTimeout(buffer.timer);
-        }
-
-        // Programar procesamiento agrupado tras 2.5 segundos de inactividad
-        buffer.timer = setTimeout(async () => {
-          userMessageBuffers.delete(jid);
-          const fullMessageText = buffer.messages.join('\n').trim();
-          const finalSenderName = buffer.senderName || 'Cliente';
-
-          try {
-            // 1. Indicar que el bot está escribiendo
-            await sock.sendPresenceUpdate('composing', jid);
-
-            // 2. Pequeño retardo natural para simular escritura humana
-            if (config.bot.typingDelayMs > 0) {
-              await new Promise((resolve) => setTimeout(resolve, config.bot.typingDelayMs));
-            }
-
-            // 3. Obtener respuesta de IA (procesando el mensaje completo agrupado)
-            const replyText = await getAiResponse(jid, fullMessageText, finalSenderName);
-
-            // 4. Detener indicador de escribiendo
-            await sock.sendPresenceUpdate('paused', jid);
-
-            // 5. Enviar mensaje de respuesta único al cliente
-            await sock.sendMessage(jid, { text: replyText });
-            addBotLog(`🤖 Respuesta enviada a ${finalSenderName}: "${replyText.substring(0, 60)}..."`);
-          } catch (error) {
-            console.error(`❌ Error enviando respuesta a ${jid}:`, error);
-          }
-        }, DEBOUNCE_WAIT_MS);
+        // Programar procesamiento agrupado tras 4.5 segundos de inactividad (evita respuestas duplicadas)
+        scheduleBufferFlush(jid, DEBOUNCE_WAIT_MS);
       }
     });
   } catch (error) {
