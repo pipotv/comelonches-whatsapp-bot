@@ -2,6 +2,8 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcodeTerminal from 'qrcode-terminal';
@@ -47,8 +49,17 @@ export async function startWhatsAppBot() {
 
     // Cargar credenciales guardadas
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    addBotLog(`📦 Usando Baileys v${version.join('.')} (Última versión: ${isLatest})`);
+
+    // Obtener la versión REAL más reciente de WhatsApp Web (evita error 405 por versión desactualizada)
+    let versionInfo;
+    try {
+      versionInfo = await fetchLatestWaWebVersion();
+    } catch (err) {
+      addBotLog(`⚠️ No se pudo consultar WA Web directo (${err.message}), usando respaldo Baileys...`);
+      versionInfo = await fetchLatestBaileysVersion();
+    }
+    const { version, isLatest } = versionInfo;
+    addBotLog(`📦 Usando WhatsApp Web v${version.join('.')} (Última versión: ${isLatest})`);
 
     // Crear socket de conexión con logger silencioso para mantener la consola limpia
     sock = makeWASocket({
@@ -56,7 +67,7 @@ export async function startWhatsAppBot() {
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false, // Lo manejamos nosotros para mayor control
       auth: state,
-      browser: ['Comelonches Bot', 'Chrome', '1.0.0'],
+      browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
     });
 
