@@ -38,11 +38,86 @@ export function addBotLog(message) {
 }
 
 let sock = null;
+let isStarting = false;
+let reconnectTimer = null;
+let consecutiveFailures = 0;
+
+// Última versión verificada y funcional de WhatsApp Web (evita degradar a versiones viejas que dan error 405)
+let cachedWaVersion = [2, 3000, 1056908692];
+
+/**
+ * Obtiene la versión más reciente de WhatsApp Web desde múltiples fuentes confiables.
+ * Nunca degrada a una versión más antigua que cachedWaVersion.
+ */
+async function resolveWhatsAppVersion() {
+  // 1. Fuente principal: repositorio público wppconnect/wa-version (actualizado a diario en GitHub CDN)
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(
+      'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json',
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+
+    if (res.ok) {
+      const json = await res.json();
+      const match = String(json?.currentVersion || '').match(/(\d+)\.(\d+)\.(\d+)/);
+      if (match) {
+        const parsed = [Number(match[1]), Number(match[2]), Number(match[3])];
+        if (parsed[2] >= cachedWaVersion[2]) {
+          cachedWaVersion = parsed;
+          return { version: parsed, isLatest: true, source: 'wppconnect' };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('⚠️ [WA Version] No se pudo leer wppconnect:', err.message);
+  }
+
+  // 2. Respaldo: consulta directa a WhatsApp Web (solo aceptar si isLatest === true y es >= cachedWaVersion)
+  try {
+    const waInfo = await fetchLatestWaWebVersion();
+    if (waInfo?.isLatest && Array.isArray(waInfo.version) && waInfo.version[2] >= cachedWaVersion[2]) {
+      cachedWaVersion = waInfo.version;
+      return { version: waInfo.version, isLatest: true, source: 'wa-web' };
+    }
+  } catch (err) {
+    console.warn('⚠️ [WA Version] Error en fetchLatestWaWebVersion:', err.message);
+  }
+
+  // 3. Respaldo: Baileys repo (solo si es más nueva que la versión cacheada)
+  try {
+    const baileysInfo = await fetchLatestBaileysVersion();
+    if (Array.isArray(baileysInfo?.version) && baileysInfo.version[2] > cachedWaVersion[2]) {
+      cachedWaVersion = baileysInfo.version;
+      return { version: baileysInfo.version, isLatest: true, source: 'baileys' };
+    }
+  } catch (err) {
+    console.warn('⚠️ [WA Version] Error en fetchLatestBaileysVersion:', err.message);
+  }
+
+  // 4. Fallback seguro: usar la última versión conocida que sí funciona (nunca la versión vieja que da 405)
+  return { version: cachedWaVersion, isLatest: true, source: 'cache' };
+}
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsAppBot();
+  }, delayMs);
+}
 
 /**
  * Inicia o reinicia la conexión con WhatsApp Web
  */
 export async function startWhatsAppBot() {
+  if (isStarting) return;
+  isStarting = true;
+
   try {
     addBotLog('🔄 Inicializando cliente de WhatsApp...');
     botState.status = 'disconnected';
@@ -51,15 +126,8 @@ export async function startWhatsAppBot() {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
 
     // Obtener la versión REAL más reciente de WhatsApp Web (evita error 405 por versión desactualizada)
-    let versionInfo;
-    try {
-      versionInfo = await fetchLatestWaWebVersion();
-    } catch (err) {
-      addBotLog(`⚠️ No se pudo consultar WA Web directo (${err.message}), usando respaldo Baileys...`);
-      versionInfo = await fetchLatestBaileysVersion();
-    }
-    const { version, isLatest } = versionInfo;
-    addBotLog(`📦 Usando WhatsApp Web v${version.join('.')} (Última versión: ${isLatest})`);
+    const { version, isLatest, source } = await resolveWhatsAppVersion();
+    addBotLog(`📦 Usando WhatsApp Web v${version.join('.')} (Fuente: ${source}, Actualizada: ${isLatest})`);
 
     // Crear socket de conexión con logger silencioso para mantener la consola limpia
     sock = makeWASocket({
@@ -79,6 +147,7 @@ export async function startWhatsAppBot() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
+        consecutiveFailures = 0;
         botState.status = 'waiting_qr';
         botState.qrString = qr;
         
@@ -105,7 +174,10 @@ export async function startWhatsAppBot() {
         botState.qrDataUrl = null;
         botState.user = null;
 
-        addBotLog(`⚠️ Conexión cerrada. Código: ${statusCode}. Reconectando: ${shouldReconnect}`);
+        consecutiveFailures++;
+        const backoffMs = Math.min(3000 * Math.pow(1.5, Math.max(0, consecutiveFailures - 1)), 60000);
+
+        addBotLog(`⚠️ Conexión cerrada. Código: ${statusCode}. Reconectando en ${Math.round(backoffMs / 1000)}s...`);
 
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           addBotLog('🔄 Sesión desvinculada. Limpiando credenciales y generando nuevo QR automáticamente...');
@@ -116,13 +188,15 @@ export async function startWhatsAppBot() {
           } catch (e) {
             console.error('Error limpiando auth folder:', e);
           }
-          setTimeout(() => startWhatsAppBot(), 2000);
+          consecutiveFailures = 0;
+          scheduleReconnect(2000);
         } else if (shouldReconnect) {
-          setTimeout(() => startWhatsAppBot(), 3000);
+          scheduleReconnect(backoffMs);
         } else {
-          setTimeout(() => startWhatsAppBot(), 5000);
+          scheduleReconnect(5000);
         }
       } else if (connection === 'open') {
+        consecutiveFailures = 0;
         botState.status = 'connected';
         botState.qrString = null;
         botState.qrDataUrl = null;
@@ -295,6 +369,8 @@ export async function startWhatsAppBot() {
     });
   } catch (error) {
     console.error('❌ Error al iniciar el bot de WhatsApp:', error);
-    setTimeout(() => startWhatsAppBot(), 5000);
+    scheduleReconnect(5000);
+  } finally {
+    isStarting = false;
   }
 }
