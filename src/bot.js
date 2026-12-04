@@ -2,8 +2,6 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion,
-  Browsers,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import qrcodeTerminal from 'qrcode-terminal';
@@ -38,96 +36,19 @@ export function addBotLog(message) {
 }
 
 let sock = null;
-let isStarting = false;
-let reconnectTimer = null;
-let consecutiveFailures = 0;
-
-// Última versión verificada y funcional de WhatsApp Web (evita degradar a versiones viejas que dan error 405)
-let cachedWaVersion = [2, 3000, 1056908692];
-
-/**
- * Obtiene la versión más reciente de WhatsApp Web desde múltiples fuentes confiables.
- * Nunca degrada a una versión más antigua que cachedWaVersion.
- */
-async function resolveWhatsAppVersion() {
-  // 1. Fuente principal: repositorio público wppconnect/wa-version (actualizado a diario en GitHub CDN)
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(
-      'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json',
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-
-    if (res.ok) {
-      const json = await res.json();
-      const match = String(json?.currentVersion || '').match(/(\d+)\.(\d+)\.(\d+)/);
-      if (match) {
-        const parsed = [Number(match[1]), Number(match[2]), Number(match[3])];
-        if (parsed[2] >= cachedWaVersion[2]) {
-          cachedWaVersion = parsed;
-          return { version: parsed, isLatest: true, source: 'wppconnect' };
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('⚠️ [WA Version] No se pudo leer wppconnect:', err.message);
-  }
-
-  // 2. Respaldo: consulta directa a WhatsApp Web (solo aceptar si isLatest === true y es >= cachedWaVersion)
-  try {
-    const waInfo = await fetchLatestWaWebVersion();
-    if (waInfo?.isLatest && Array.isArray(waInfo.version) && waInfo.version[2] >= cachedWaVersion[2]) {
-      cachedWaVersion = waInfo.version;
-      return { version: waInfo.version, isLatest: true, source: 'wa-web' };
-    }
-  } catch (err) {
-    console.warn('⚠️ [WA Version] Error en fetchLatestWaWebVersion:', err.message);
-  }
-
-  // 3. Respaldo: Baileys repo (solo si es más nueva que la versión cacheada)
-  try {
-    const baileysInfo = await fetchLatestBaileysVersion();
-    if (Array.isArray(baileysInfo?.version) && baileysInfo.version[2] > cachedWaVersion[2]) {
-      cachedWaVersion = baileysInfo.version;
-      return { version: baileysInfo.version, isLatest: true, source: 'baileys' };
-    }
-  } catch (err) {
-    console.warn('⚠️ [WA Version] Error en fetchLatestBaileysVersion:', err.message);
-  }
-
-  // 4. Fallback seguro: usar la última versión conocida que sí funciona (nunca la versión vieja que da 405)
-  return { version: cachedWaVersion, isLatest: true, source: 'cache' };
-}
-
-function scheduleReconnect(delayMs) {
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-  }
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    startWhatsAppBot();
-  }, delayMs);
-}
 
 /**
  * Inicia o reinicia la conexión con WhatsApp Web
  */
 export async function startWhatsAppBot() {
-  if (isStarting) return;
-  isStarting = true;
-
   try {
     addBotLog('🔄 Inicializando cliente de WhatsApp...');
     botState.status = 'disconnected';
 
     // Cargar credenciales guardadas
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-
-    // Obtener la versión REAL más reciente de WhatsApp Web (evita error 405 por versión desactualizada)
-    const { version, isLatest, source } = await resolveWhatsAppVersion();
-    addBotLog(`📦 Usando WhatsApp Web v${version.join('.')} (Fuente: ${source}, Actualizada: ${isLatest})`);
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    addBotLog(`📦 Usando Baileys v${version.join('.')} (Última versión: ${isLatest})`);
 
     // Crear socket de conexión con logger silencioso para mantener la consola limpia
     sock = makeWASocket({
@@ -135,7 +56,7 @@ export async function startWhatsAppBot() {
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false, // Lo manejamos nosotros para mayor control
       auth: state,
-      browser: Browsers.ubuntu('Chrome'),
+      browser: ['Comelonches Bot', 'Chrome', '1.0.0'],
       syncFullHistory: false,
     });
 
@@ -147,7 +68,6 @@ export async function startWhatsAppBot() {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
-        consecutiveFailures = 0;
         botState.status = 'waiting_qr';
         botState.qrString = qr;
         
@@ -174,10 +94,7 @@ export async function startWhatsAppBot() {
         botState.qrDataUrl = null;
         botState.user = null;
 
-        consecutiveFailures++;
-        const backoffMs = Math.min(3000 * Math.pow(1.5, Math.max(0, consecutiveFailures - 1)), 60000);
-
-        addBotLog(`⚠️ Conexión cerrada. Código: ${statusCode}. Reconectando en ${Math.round(backoffMs / 1000)}s...`);
+        addBotLog(`⚠️ Conexión cerrada. Código: ${statusCode}. Reconectando: ${shouldReconnect}`);
 
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           addBotLog('🔄 Sesión desvinculada. Limpiando credenciales y generando nuevo QR automáticamente...');
@@ -188,15 +105,13 @@ export async function startWhatsAppBot() {
           } catch (e) {
             console.error('Error limpiando auth folder:', e);
           }
-          consecutiveFailures = 0;
-          scheduleReconnect(2000);
+          setTimeout(() => startWhatsAppBot(), 2000);
         } else if (shouldReconnect) {
-          scheduleReconnect(backoffMs);
+          setTimeout(() => startWhatsAppBot(), 3000);
         } else {
-          scheduleReconnect(5000);
+          setTimeout(() => startWhatsAppBot(), 5000);
         }
       } else if (connection === 'open') {
-        consecutiveFailures = 0;
         botState.status = 'connected';
         botState.qrString = null;
         botState.qrDataUrl = null;
@@ -208,66 +123,9 @@ export async function startWhatsAppBot() {
       }
     });
 
-    // Buffer de mensajes entrantes por usuario para agrupar ráfagas rápidas (ej. "Hola" + "buenas tardes")
+    // Buffer de mensajes entrantes por usuario para agrupar ráfagas rápidas (ej. "Hola" y luego "buenas tardes")
     const userMessageBuffers = new Map();
-    const processingJids = new Set();
-    const DEBOUNCE_WAIT_MS = 2500; // Espera 2.5 segundos tras el último mensaje para responder rápido y sin duplicados
-
-    function scheduleBufferFlush(jid, delayMs = DEBOUNCE_WAIT_MS) {
-      const buffer = userMessageBuffers.get(jid);
-      if (!buffer) return;
-
-      if (buffer.timer) {
-        clearTimeout(buffer.timer);
-      }
-
-      buffer.timer = setTimeout(async () => {
-        // Si ya hay una respuesta en curso para este cliente, esperar brevemente para no responder en paralelo
-        if (processingJids.has(jid)) {
-          scheduleBufferFlush(jid, 1000);
-          return;
-        }
-
-        const currentBuffer = userMessageBuffers.get(jid);
-        if (!currentBuffer || currentBuffer.messages.length === 0) return;
-
-        userMessageBuffers.delete(jid);
-        processingJids.add(jid);
-
-        const fullMessageText = currentBuffer.messages.join('\n').trim();
-        const finalSenderName = currentBuffer.senderName || 'Cliente';
-
-        try {
-          // 1. Indicar que el bot está escribiendo
-          await sock.sendPresenceUpdate('composing', jid);
-
-          // 2. Pequeño retardo natural para simular escritura humana
-          if (config.bot.typingDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, config.bot.typingDelayMs));
-          }
-
-          // 3. Obtener respuesta de IA (procesando el mensaje completo agrupado)
-          const replyText = await getAiResponse(jid, fullMessageText, finalSenderName);
-
-          // 4. Detener indicador de escribiendo
-          await sock.sendPresenceUpdate('paused', jid);
-
-          // 5. Enviar mensaje de respuesta único al cliente
-          if (replyText) {
-            await sock.sendMessage(jid, { text: replyText });
-            addBotLog(`🤖 Respuesta enviada a ${finalSenderName}: "${replyText.substring(0, 60)}..."`);
-          }
-        } catch (error) {
-          console.error(`❌ Error enviando respuesta a ${jid}:`, error);
-        } finally {
-          processingJids.delete(jid);
-          // Si llegaron nuevos mensajes mientras se generaba la respuesta anterior, procesarlos enseguida
-          if (userMessageBuffers.has(jid)) {
-            scheduleBufferFlush(jid, 1500);
-          }
-        }
-      }, delayMs);
-    }
+    const DEBOUNCE_WAIT_MS = 2500; // Espera 2.5 segundos tras el último mensaje para responder una sola vez
 
     // Manejador de mensajes entrantes
     sock.ev.on('messages.upsert', async (m) => {
@@ -275,13 +133,18 @@ export async function startWhatsAppBot() {
       if (m.type !== 'notify') return;
 
       for (const msg of m.messages) {
-        // Ignorar mensajes enviados por nuestra propia cuenta para evitar bucles
+        // Ignorar mensajes enviados por el propio bot para evitar bucles
         if (msg.key.fromMe) continue;
 
         const jid = msg.key.remoteJid;
 
-        // Ignorar actualizaciones de estados, broadcasts o grupos
-        if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us')) continue;
+        // Ignorar actualizaciones de estados o broadcasts
+        if (!jid || jid === 'status@broadcast') continue;
+
+        // Si es un grupo, ignorar para solo responder chats individuales
+        if (jid.endsWith('@g.us')) {
+          continue;
+        }
 
         // Extraer texto del mensaje
         const messageContent =
@@ -319,14 +182,43 @@ export async function startWhatsAppBot() {
           buffer.senderName = senderName;
         }
 
+        // Cancelar el temporizador anterior si el usuario sigue enviando mensajes
+        if (buffer.timer) {
+          clearTimeout(buffer.timer);
+        }
+
         // Programar procesamiento agrupado tras 2.5 segundos de inactividad
-        scheduleBufferFlush(jid, DEBOUNCE_WAIT_MS);
+        buffer.timer = setTimeout(async () => {
+          userMessageBuffers.delete(jid);
+          const fullMessageText = buffer.messages.join('\n').trim();
+          const finalSenderName = buffer.senderName || 'Cliente';
+
+          try {
+            // 1. Indicar que el bot está escribiendo
+            await sock.sendPresenceUpdate('composing', jid);
+
+            // 2. Pequeño retardo natural para simular escritura humana
+            if (config.bot.typingDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, config.bot.typingDelayMs));
+            }
+
+            // 3. Obtener respuesta de IA (procesando el mensaje completo agrupado)
+            const replyText = await getAiResponse(jid, fullMessageText, finalSenderName);
+
+            // 4. Detener indicador de escribiendo
+            await sock.sendPresenceUpdate('paused', jid);
+
+            // 5. Enviar mensaje de respuesta único al cliente
+            await sock.sendMessage(jid, { text: replyText });
+            addBotLog(`🤖 Respuesta enviada a ${finalSenderName}: "${replyText.substring(0, 60)}..."`);
+          } catch (error) {
+            console.error(`❌ Error enviando respuesta a ${jid}:`, error);
+          }
+        }, DEBOUNCE_WAIT_MS);
       }
     });
   } catch (error) {
     console.error('❌ Error al iniciar el bot de WhatsApp:', error);
-    scheduleReconnect(5000);
-  } finally {
-    isStarting = false;
+    setTimeout(() => startWhatsAppBot(), 5000);
   }
 }
