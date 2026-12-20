@@ -11,6 +11,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { getAiResponse } from './gemini.js';
 import { config } from './config.js';
+import { useSupabaseAuthState } from './supabaseAuth.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -19,6 +20,7 @@ const AUTH_FOLDER = path.resolve(__dirname, '../auth_info_baileys');
 // Estado global de la conexión del bot
 export const botState = {
   status: 'disconnected', // 'disconnected' | 'waiting_qr' | 'connected'
+  storage: 'local', // 'supabase' | 'local'
   qrString: null,
   qrDataUrl: null,
   user: null,
@@ -45,8 +47,47 @@ export async function startWhatsAppBot() {
     addBotLog('🔄 Inicializando cliente de WhatsApp...');
     botState.status = 'disconnected';
 
-    // Cargar credenciales guardadas
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
+    // Limpiar listeners del socket anterior si existía (evita fugas de memoria)
+    if (sock) {
+      try {
+        sock.ev.removeAllListeners();
+      } catch {}
+    }
+
+    // Cargar credenciales guardadas (Supabase persistente si está configurado; disco local como respaldo)
+    let state;
+    let saveCreds;
+    let clearSession;
+
+    if (config.supabase.url && config.supabase.key) {
+      try {
+        const supaAuth = await useSupabaseAuthState({
+          url: config.supabase.url,
+          key: config.supabase.key,
+          table: config.supabase.table,
+        });
+        state = supaAuth.state;
+        saveCreds = supaAuth.saveCreds;
+        clearSession = supaAuth.clearState;
+        botState.storage = 'supabase';
+        addBotLog(`💾 Sesión persistente en Supabase activa (${supaAuth.loadedCount} registros cargados)`);
+      } catch (supaErr) {
+        addBotLog(`⚠️ Error conectando a Supabase (${supaErr.message}). Usando disco local temporal.`);
+      }
+    }
+
+    if (!state) {
+      const localAuth = await useMultiFileAuthState(AUTH_FOLDER);
+      state = localAuth.state;
+      saveCreds = localAuth.saveCreds;
+      clearSession = async () => {
+        if (fs.existsSync(AUTH_FOLDER)) {
+          fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
+        }
+      };
+      botState.storage = 'local';
+    }
+
     const { version, isLatest } = await fetchLatestBaileysVersion();
     addBotLog(`📦 Usando Baileys v${version.join('.')} (Última versión: ${isLatest})`);
 
@@ -99,11 +140,9 @@ export async function startWhatsAppBot() {
         if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
           addBotLog('🔄 Sesión desvinculada. Limpiando credenciales y generando nuevo QR automáticamente...');
           try {
-            if (fs.existsSync(AUTH_FOLDER)) {
-              fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
-            }
+            await clearSession();
           } catch (e) {
-            console.error('Error limpiando auth folder:', e);
+            console.error('Error limpiando sesión:', e);
           }
           setTimeout(() => startWhatsAppBot(), 2000);
         } else if (shouldReconnect) {

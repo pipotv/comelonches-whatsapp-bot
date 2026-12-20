@@ -16,6 +16,7 @@ export function createServer() {
   app.get('/api/status', (req, res) => {
     res.json({
       status: botState.status,
+      storage: botState.storage,
       hasQr: !!botState.qrDataUrl,
       qrDataUrl: botState.qrDataUrl,
       user: botState.user,
@@ -282,6 +283,7 @@ export function createServer() {
       <div id="statusBadge" class="status-badge waiting">
         <span>●</span> <span id="statusText">Cargando estado...</span>
       </div>
+      <div id="storageBadge" style="font-size: 0.82rem; color: var(--text-muted); margin: -8px 0 14px 2px;"></div>
 
       <div class="qr-container" id="qrWrapper">
         <div id="qrContent" style="text-align: center;">
@@ -347,6 +349,16 @@ export function createServer() {
         // Actualizar logs
         if (data.logs && data.logs.length > 0) {
           logBox.textContent = data.logs.join('\\n');
+        }
+
+        // Actualizar indicador de almacenamiento de sesión
+        const storageBadge = document.getElementById('storageBadge');
+        if (storageBadge) {
+          if (data.storage === 'supabase') {
+            storageBadge.innerHTML = '💾 Sesión persistente: <strong style="color:#10b981;">Supabase ACTIVO</strong> (sobrevive reinicios)';
+          } else {
+            storageBadge.innerHTML = '⚠️ Sesión en disco temporal (configura SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en Render)';
+          }
         }
 
         // Actualizar Estado

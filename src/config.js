@@ -17,4 +17,9 @@ export const config = {
   bot: {
     typingDelayMs: parseInt(process.env.BOT_TYPING_DELAY_MS || '1500', 10),
   },
+  supabase: {
+    url: (process.env.SUPABASE_URL || '').trim(),
+    key: (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '').trim(),
+    table: (process.env.SUPABASE_AUTH_TABLE || 'whatsapp_auth').trim(),
+  },
 };
